@@ -1,3 +1,12 @@
 __pycache__/
 *.py[cod]
 .venv/
+# Never commit arbitrary imported records or generated reports by default.
+*.csv
+!data/invoices.csv
+!data/payments.csv
+*.json
+.env
+.env.*
+*.pem
+*.key

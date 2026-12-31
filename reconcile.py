@@ -4,6 +4,9 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import io
+import os
+import stat
 import re
 import sys
 from pathlib import Path
@@ -15,12 +18,14 @@ class InputError(ValueError):
 
 _ID = re.compile(r"[A-Za-z0-9_-]{1,40}")
 _AMOUNT = re.compile(r"[0-9]{1,9}(?:\.[0-9]{1,2})?")
+MAX_FILE_BYTES = 1024 * 1024
+MAX_ROWS = 10_000
 
 
 def parse_amount(raw: str) -> int:
     """Convert a validated decimal amount to integer cents, without floats."""
     if not _AMOUNT.fullmatch(raw):
-        raise InputError(f"invalid amount: {raw!r}")
+        raise InputError("invalid amount")
     whole, _, fraction = raw.partition(".")
     return int(whole) * 100 + int(fraction.ljust(2, "0"))
 
@@ -28,25 +33,37 @@ def parse_amount(raw: str) -> int:
 def read_rows(path: Path, headers: tuple[str, ...]) -> list[dict]:
     rows = []
     seen_ids = set()
-    with path.open(encoding="utf-8-sig", newline="") as handle:
-        reader = csv.reader(handle, strict=True)
-        if tuple(next(reader, [])) != headers:
-            raise InputError(f"{path.name}: expected header {','.join(headers)}")
-        for line, raw in enumerate(reader, 2):
-            try:
-                if len(raw) != len(headers):
-                    raise InputError("wrong column count")
-                record = dict(zip(headers, raw))
-                for field in headers[:-1]:
-                    if not _ID.fullmatch(record[field]):
-                        raise InputError(f"invalid {field}")
-                identifier = record[headers[0]]
-                if identifier in seen_ids:
-                    raise InputError(f"duplicate {headers[0]}: {identifier}")
-                seen_ids.add(identifier)
-                rows.append({**record, "amount_cents": parse_amount(record["amount"])})
-            except InputError as exc:
-                raise InputError(f"{path.name}: record {line}: {exc}") from exc
+    # Restrict the demo to bounded, regular-file snapshots. On platforms
+    # supporting O_NONBLOCK, opening a FIFO cannot hang waiting for a writer.
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise InputError("input must be a regular file")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise InputError("input must be a regular file")
+        content = handle.read(MAX_FILE_BYTES + 1)
+    if len(content) > MAX_FILE_BYTES:
+        raise InputError("input exceeds maximum size")
+    reader = csv.reader(io.StringIO(content.decode("utf-8-sig"), newline=""), strict=True)
+    if tuple(next(reader, [])) != headers:
+        raise InputError(f"expected header {','.join(headers)}")
+    for line, raw in enumerate(reader, 2):
+        if line - 1 > MAX_ROWS:
+            raise InputError("input exceeds maximum row count")
+        try:
+            if len(raw) != len(headers):
+                raise InputError("wrong column count")
+            record = dict(zip(headers, raw))
+            for field in headers[:-1]:
+                if not _ID.fullmatch(record[field]):
+                    raise InputError(f"invalid {field}")
+            identifier = record[headers[0]]
+            if identifier in seen_ids:
+                raise InputError(f"duplicate {headers[0]}")
+            seen_ids.add(identifier)
+            rows.append({**record, "amount_cents": parse_amount(record["amount"])})
+        except InputError as exc:
+            raise InputError(f"record {line}: {exc}") from exc
     return rows
 
 
@@ -104,8 +121,11 @@ def main(argv: list[str] | None = None) -> int:
         invoices = read_rows(args.invoices, ("invoice_id", "amount"))
         payments = read_rows(args.payments, ("payment_id", "invoice_id", "amount"))
         report = reconcile(invoices, payments)
-    except (InputError, OSError, UnicodeError, csv.Error) as exc:
+    except InputError as exc:
         print(f"Validation failed: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, UnicodeError, csv.Error):
+        print("Validation failed: unreadable file or invalid CSV encoding/format", file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0

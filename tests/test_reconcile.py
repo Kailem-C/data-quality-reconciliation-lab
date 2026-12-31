@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 
-from reconcile import InputError, parse_amount, read_rows, reconcile
+from reconcile import InputError, MAX_FILE_BYTES, MAX_ROWS, parse_amount, read_rows, reconcile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -40,6 +40,33 @@ class ReconciliationTests(unittest.TestCase):
                 path.write_text(content)
                 with self.assertRaises(InputError):
                     read_rows(path, ("invoice_id", "amount"))
+
+    def test_resource_limits(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "input.csv"
+            path.write_bytes(b"x" * (MAX_FILE_BYTES + 1))
+            with self.assertRaisesRegex(InputError, "maximum size"):
+                read_rows(path, ("invoice_id", "amount"))
+            path.write_text("invoice_id,amount\n" + "".join(
+                f"I{i},1\n" for i in range(MAX_ROWS + 1)))
+            with self.assertRaisesRegex(InputError, "maximum row count"):
+                read_rows(path, ("invoice_id", "amount"))
+            with self.assertRaisesRegex(InputError, "regular file"):
+                read_rows(Path(temp), ("invoice_id", "amount"))
+
+    def test_cli_errors_do_not_echo_values_or_filenames(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "private-filename.csv"
+            path.write_text("invoice_id,amount\nI1,sensitive-value\n")
+            result = subprocess.run([sys.executable, "-B", "-m", "reconcile", str(path),
+                                     "data/payments.csv"], cwd=ROOT, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("sensitive-value", result.stderr)
+            self.assertNotIn("private-filename", result.stderr)
+            path.write_bytes(b"\xff")
+            with self.assertRaises(UnicodeError):
+                read_rows(path, ("invoice_id", "amount"))
 
     def test_empty_inputs(self):
         self.assertEqual(reconcile([], [])["payment_total_cents"], 0)
